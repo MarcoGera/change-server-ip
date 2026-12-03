@@ -1,6 +1,9 @@
 # change-server-ip
 
-Небольшая утилита для серверов с **3x-ui** + **telemt/MTProxyL**.  
+Небольшая утилита для серверов с **3x-ui** + **telemt/MTProxyL**.
+https://github.com/MHSanaei/3x-ui
+https://github.com/telemt/telemt
+https://github.com/Liafanx/MTProxyL/
 Заменяет старый публичный IP-адрес сервера на новый в известных конфигурационных файлах, создаёт резервную копию и перезапускает затронутые сервисы.
 
 ## Что изменяет
