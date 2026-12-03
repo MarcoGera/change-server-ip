@@ -1,0 +1,311 @@
+#!/usr/bin/env python3
+import argparse, datetime, ipaddress, os, re, shutil, subprocess, sys
+from pathlib import Path
+
+KNOWN_FILES = [
+    "/etc/x-ui/install-result.env",
+    "/opt/mtproxyl/settings.conf",
+    "/opt/mtproxyl/mtproxy/config.toml",
+    "/opt/mtproxyl/.web-public-ip",
+    "/etc/telemt/telemt.toml",
+]
+
+SERVICE_RESTART = ["telemt"]  # restarted if active
+
+def is_ip(s):
+    try:
+        ipaddress.ip_address(s)
+        return True
+    except Exception:
+        return False
+
+def read_text(p):
+    return Path(p).read_text(encoding="utf-8", errors="replace")
+
+def write_text(p, s, dry_run=False):
+    if dry_run:
+        return
+    Path(p).write_text(s, encoding="utf-8")
+
+def detect_old_ip(explicit_old=None):
+    if explicit_old:
+        return explicit_old
+    # 1) mtproxyl settings
+    p = Path("/opt/mtproxyl/settings.conf")
+    if p.exists():
+        m = re.search(r"^CUSTOM_IP='([^']*)'", read_text(p), re.M)
+        if m and is_ip(m.group(1)):
+            return m.group(1)
+    # 2) mtproxy config
+    p = Path("/opt/mtproxyl/mtproxy/config.toml")
+    if p.exists():
+        m = re.search(r'^\s*public_host\s*=\s*"([^"]+)"', read_text(p), re.M)
+        if m and is_ip(m.group(1)):
+            return m.group(1)
+    # 3) install-result.env
+    p = Path("/etc/x-ui/install-result.env")
+    if p.exists():
+        m = re.search(r'XUI_ACCESS_URL=https?://([^:/]+)', read_text(p))
+        if m and is_ip(m.group(1)):
+            return m.group(1)
+    # 4) current system IP that is not loopback/docker-private common? fallback: first global
+    try:
+        out = subprocess.check_output(["hostname", "-I"], text=True).strip().split()
+        for ip in out:
+            if is_ip(ip) and not ip.startswith("127.") and not ip.startswith("172.17."):
+                return ip
+    except Exception:
+        pass
+    return None
+
+def backup_files(files, backup_root, dry_run=False):
+    backed = []
+    for f in files:
+        p = Path(f)
+        if not p.exists():
+            continue
+        dst = backup_root / f.lstrip("/")
+        if not dry_run:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(p, dst)
+        backed.append((str(p), str(dst)))
+    return backed
+
+def replace_in_file(path, old, new, dry_run=False):
+    p = Path(path)
+    if not p.exists():
+        return 0
+    s = read_text(p)
+    if old not in s:
+        return 0
+    ns = s.replace(old, new)
+    if ns != s:
+        write_text(p, ns, dry_run=dry_run)
+        return s.count(old)
+    return 0
+
+def update_telemt_public_host(path, new_ip, dry_run=False):
+    p = Path(path)
+    if not p.exists():
+        return "missing"
+    s = read_text(p)
+    original = s
+    # replace existing public_host in general.links
+    if re.search(r'(?ms)^\[general\.links\].*?^\s*public_host\s*=\s*"[^"]+"', s):
+        s = re.sub(r'(?m)^(\s*public_host\s*=\s*")[^"]+(")', r'\g<1>' + new_ip + r'\2', s, count=1)
+        action = "replaced public_host"
+    elif re.search(r'(?m)^\[general\.links\]', s):
+        s = re.sub(r'(?m)^(\[general\.links\]\s*)$', r'\1' + "\npublic_host = \"" + new_ip + "\"", s, count=1)
+        action = "added public_host to [general.links]"
+    else:
+        # insert after [general] block (before next section) or before [server]/[general.modes]
+        block = '\n[general.links]\npublic_host = "' + new_ip + '"\n'
+        m = re.search(r'(?m)^\[(general\.modes|server)\]', s)
+        if m:
+            s = s[:m.start()] + block + s[m.start():]
+            action = "inserted [general.links]"
+        else:
+            s = s.rstrip() + "\n" + block
+            action = "appended [general.links]"
+    if s != original:
+        write_text(p, s, dry_run=dry_run)
+    return action
+
+def update_web_public_ip(path, new_ip, dry_run=False):
+    p = Path(path)
+    ts = int(datetime.datetime.now(datetime.timezone.utc).timestamp())
+    content = f"{ts} github.com|{new_ip}|false| {new_ip}\n"
+    old = read_text(p) if p.exists() else ""
+    if old != content:
+        if not dry_run:
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content, encoding="utf-8")
+        return True
+    return False
+
+def active_services():
+    active = []
+    for svc in SERVICE_RESTART:
+        r = subprocess.run(["systemctl", "is-active", f"{svc}.service"], capture_output=True, text=True)
+        if r.stdout.strip() == "active":
+            active.append(svc)
+    # x-ui usually doesn't need restart for install-result.env, but keep optional
+    return active
+
+def restart_services(services, dry_run=False):
+    results = []
+    for svc in services:
+        if dry_run:
+            results.append((svc, "dry-run"))
+            continue
+        r = subprocess.run(["systemctl", "restart", f"{svc}.service"], capture_output=True, text=True)
+        if r.returncode == 0:
+            # brief check
+            time.sleep(1)
+            a = subprocess.run(["systemctl", "is-active", f"{svc}.service"], capture_output=True, text=True)
+            results.append((svc, a.stdout.strip()))
+        else:
+            err = (r.stderr or r.stdout).strip().splitlines()[-1] if (r.stderr or r.stdout) else "failed"
+            results.append((svc, f"failed: {err}"))
+    return results
+
+import time
+
+def extra_scan(old_ip):
+    # scan common config locations for leftover old IP, excluding logs/backups/runtime
+    roots = ["/etc", "/opt", "/usr/local/bin", "/usr/local/x-ui"]
+    excludes = ["/opt/mtproxyl/backups", "/opt/mtproxyl/releases", "/var/log", "/root/.local/state/opencode"]
+    hits = []
+    for root in roots:
+        if not os.path.exists(root):
+            continue
+        for dp, dn, fn in os.walk(root):
+            if any(dp == ex or dp.startswith(ex + "/") for ex in excludes):
+                dn[:] = []
+                continue
+            for n in fn:
+                fp = os.path.join(dp, n)
+                try:
+                    if os.path.getsize(fp) > 5 * 1024 * 1024:
+                        continue
+                    data = Path(fp).read_text(encoding="utf-8", errors="ignore")
+                except Exception:
+                    continue
+                if old_ip in data:
+                    hits.append(fp)
+    return hits
+
+def prompt_ip(label, default=None):
+    prompt = f"{label}"
+    if default:
+        prompt += f" [{default}]"
+    prompt += ": "
+    try:
+        v = input(prompt).strip()
+    except EOFError:
+        v = ""
+    return v or (default or "")
+
+def main():
+    ap = argparse.ArgumentParser(description="Replace server IP in 3x-ui/telemt/mtproxyl configs")
+    ap.add_argument("new_ip", nargs="?", help="New server IP address (prompted if omitted)")
+    ap.add_argument("old_ip", nargs="?", help="Old IP address (auto-detected if omitted)")
+    ap.add_argument("--old", dest="old_opt", help="Old IP address (alternative to positional)")
+    ap.add_argument("--dry-run", action="store_true", help="Show what would change, do not modify files")
+    ap.add_argument("--no-restart", action="store_true", help="Do not restart services")
+    ap.add_argument("--restart-xui", action="store_true", help="Also restart x-ui (usually not required)")
+    ap.add_argument("--restart-mtproxyl", action="store_true", help="Also restart mtproxyl service if active")
+    ap.add_argument("--scan", action="store_true", help="Scan common config dirs for leftover old IP")
+    args = ap.parse_args()
+
+    if os.geteuid() != 0:
+        print("Run as root", file=sys.stderr)
+        sys.exit(1)
+
+    detected_old = detect_old_ip(args.old_opt or args.old_ip)
+    new_ip = args.new_ip
+    if not new_ip:
+        new_ip = prompt_ip("Enter new server IP")
+    if not is_ip(new_ip):
+        print(f"Invalid new IP: {new_ip}", file=sys.stderr)
+        sys.exit(1)
+
+    old_ip = args.old_opt or args.old_ip or detected_old
+    if not old_ip or not is_ip(old_ip):
+        old_ip = prompt_ip("Enter old server IP", detected_old)
+    if not old_ip or not is_ip(old_ip):
+        print("Could not detect old IP. Pass it explicitly: change-server-ip NEW_IP OLD_IP", file=sys.stderr)
+        sys.exit(1)
+    if not old_ip or not is_ip(old_ip):
+        print("Could not detect old IP. Pass it explicitly: change-server-ip NEW_IP OLD_IP", file=sys.stderr)
+        sys.exit(1)
+    if old_ip == args.new_ip:
+        print(f"Old and new IP are the same: {old_ip}")
+        sys.exit(0)
+
+    print(f"Old IP: {old_ip}")
+    print(f"New IP: {args.new_ip}")
+    if args.dry_run:
+        print("Mode:   dry-run")
+
+    # existing files to back up
+    targets = [f for f in KNOWN_FILES if Path(f).exists()]
+    ts = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%d-%H%M%S")
+    backup_root = Path(f"/root/ip-change-backup-{ts}")
+    backups = backup_files(targets, backup_root, dry_run=args.dry_run)
+    print(f"\nBackup: {backup_root}")
+    for src, dst in backups:
+        print(f"  - {src}")
+
+    print("\nChanges:")
+    total = 0
+    for f in KNOWN_FILES:
+        if f.endswith("/.web-public-ip"):
+            changed = update_web_public_ip(f, args.new_ip, dry_run=args.dry_run)
+            if changed:
+                print(f"  [updated] {f}")
+                total += 1
+            else:
+                print(f"  [skip]    {f}")
+            continue
+        if f.endswith("/telemt.toml"):
+            # first replace any direct old IP occurrences
+            c = replace_in_file(f, old_ip, args.new_ip, dry_run=args.dry_run)
+            action = update_telemt_public_host(f, args.new_ip, dry_run=args.dry_run)
+            if c or action.startswith(("replaced", "added", "inserted", "appended")):
+                print(f"  [updated] {f} (replacements={c}, {action})")
+                total += c + 1
+            else:
+                print(f"  [skip]    {f} ({action})")
+            continue
+        c = replace_in_file(f, old_ip, args.new_ip, dry_run=args.dry_run)
+        if c:
+            print(f"  [updated] {f} ({c} replacements)")
+            total += c
+        else:
+            status = "missing" if not Path(f).exists() else "no-old-ip"
+            print(f"  [skip]    {f} ({status})")
+
+    if args.scan:
+        print("\nScan leftovers:")
+        hits = extra_scan(old_ip)
+        if hits:
+            for h in hits:
+                print(f"  ! {h}")
+        else:
+            print("  none")
+
+    services = [] if args.no_restart else active_services()
+    if args.restart_mtproxyl:
+        r = subprocess.run(["systemctl", "is-active", "mtproxyl.service"], capture_output=True, text=True)
+        if r.stdout.strip() == "active" and "mtproxyl" not in services:
+            services.append("mtproxyl")
+    if args.restart_xui and "x-ui" not in services:
+        r = subprocess.run(["systemctl", "is-active", "x-ui.service"], capture_output=True, text=True)
+        if r.stdout.strip() == "active":
+            services.append("x-ui")
+    if services:
+        print("\nRestart:")
+        for svc, state in restart_services(services, dry_run=args.dry_run):
+            print(f"  - {svc}: {state}")
+    else:
+        print("\nRestart: skipped")
+
+    print("\nVerify:")
+    for f in KNOWN_FILES:
+        p = Path(f)
+        if not p.exists():
+            continue
+        s = read_text(p)
+        has_old = old_ip in s
+        has_new = args.new_ip in s
+        mark = "OK" if (has_new and not has_old) else ("WARN" if has_old else "ok")
+        print(f"  [{mark}] {f}: new={has_new} old={has_old}")
+
+    print("\nDone.")
+    if not args.dry_run:
+        print(f"Backup saved at: {backup_root}")
+    print("Note: 3x-ui xray inbounds/hosts were not modified; they usually don't contain the server public IP. If you use IP-based links/hosts in panel, update them in 3x-ui UI.")
+
+if __name__ == "__main__":
+    main()
