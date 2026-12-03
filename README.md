@@ -1,6 +1,6 @@
 # change-server-ip
 
-Небольшая утилита для серверов с **3x-ui** + **telemt/MTProxyL**.
+Небольшая утилита при блокировке ip для серверов с **3x-ui** + **telemt** + **MTProxyL**.
 
 https://github.com/MHSanaei/3x-ui
 
