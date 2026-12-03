@@ -1,9 +1,9 @@
 # change-server-ip
 
-Small utility for servers running **3x-ui** + **telemt/MTProxyL**.  
-It replaces the old public server IP with a new one in known config files, creates a backup, and restarts affected services.
+Небольшая утилита для серверов с **3x-ui** + **telemt/MTProxyL**.  
+Заменяет старый публичный IP-адрес сервера на новый в известных конфигурационных файлах, создаёт резервную копию и перезапускает затронутые сервисы.
 
-## What it changes
+## Что изменяет
 
 - `/etc/x-ui/install-result.env` (`XUI_ACCESS_URL`)
 - `/opt/mtproxyl/settings.conf` (`CUSTOM_IP`)
@@ -11,73 +11,73 @@ It replaces the old public server IP with a new one in known config files, creat
 - `/opt/mtproxyl/.web-public-ip`
 - `/etc/telemt/telemt.toml` (`[general.links].public_host`)
 
-Before changing anything, it creates a backup in:
+Перед любыми изменениями создаётся резервная копия:
 
 ```text
 /root/ip-change-backup-YYYYMMDD-HHMMSS/
 ```
 
-## Requirements
+## Требования
 
 - Linux
 - Python 3.8+
-- root privileges
-- systemd (for service restart)
+- права root
+- systemd (для перезапуска сервисов)
 
-## Install
+## Установка
 
 ```bash
-git clone <YOUR_REPO_URL> change-server-ip
+git clone https://github.com/MarcoGera/change-server-ip.git
 cd change-server-ip
 sudo ./install.sh
 ```
 
-Or manual install:
+Или ручная установка:
 
 ```bash
 sudo install -m 0755 ./change-server-ip /usr/local/bin/change-server-ip
 ```
 
-## Usage
+## Использование
 
-Auto-detect old IP and replace with new one:
+Автоопределение старого IP и замена на новый:
 
 ```bash
 sudo change-server-ip 1.2.3.4
 ```
 
-Specify old and new IP explicitly:
+Явно указать старый и новый IP:
 
 ```bash
 sudo change-server-ip 1.2.3.4 5.6.7.8
 ```
 
-Dry run (show changes, do not modify files):
+Пробный запуск (показать изменения, не менять файлы):
 
 ```bash
 sudo change-server-ip 1.2.3.4 --dry-run --scan
 ```
 
-## Options
+## Параметры
 
 ```text
-positional arguments:
-  new_ip              New server IP address (prompted if omitted)
-  old_ip              Old IP address (auto-detected if omitted)
+позиционные аргументы:
+  new_ip              Новый IP-адрес сервера (будет запрошен, если не указан)
+  old_ip              Старый IP-адрес (определяется автоматически, если не указан)
 
-options:
-  -h, --help          Show help
-  --old OLD_OPT       Old IP address (alternative to positional)
-  --dry-run           Show what would change, do not modify files
-  --no-restart        Do not restart services
-  --restart-xui       Also restart x-ui if active
-  --restart-mtproxyl  Also restart mtproxyl if active
-  --scan              Scan common config dirs for leftover old IP
+опции:
+  -h, --help          Показать справку
+  --old OLD_OPT       Старый IP-адрес (альтернатива позиционному аргументу)
+  --dry-run           Показать, что будет изменено, без внесения изменений
+  --no-restart        Не перезапускать сервисы
+  --restart-xui       Также перезапустить x-ui, если он активен
+  --restart-mtproxyl  Также перезапустить mtproxyl, если он активен
+  --scan              Проверить типичные каталоги конфигов на остатки старого IP
 ```
 
-## Notes
+## Примечания
 
-- The script restarts `telemt` by default if it is active, so the new `public_host` is applied.
-- `x-ui` usually does not need restart for `install-result.env`; use `--restart-xui` only if needed.
-- Historical log files are not modified.
-- 3x-ui inbound/host settings in the database are not modified; they usually do not contain the server public IP. If you configured IP-based hosts/links in the panel, update them in the 3x-ui UI.
+- По умолчанию утилита перезапускает `telemt`, если сервис активен, чтобы применился новый `public_host`.
+- `x-ui` обычно не требует перезапуска из-за `install-result.env`; используйте `--restart-xui` только при необходимости.
+- Исторические файлы логов не изменяются.
+- Настройки inbound/host в базе данных 3x-ui не изменяются; обычно они не содержат публичный IP сервера. Если вы настроили IP-based hosts/links в панели, обновите их в интерфейсе 3x-ui.
